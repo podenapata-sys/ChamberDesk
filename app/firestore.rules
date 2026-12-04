@@ -1,0 +1,88 @@
+rules_version = '2';
+
+// ChamberDesk — who may read and write what.
+//
+// Publish in the Firebase console (Firestore Database → Rules) or with
+// `firebase deploy --only firestore:rules`. Turn OFF public sign-up (Authentication →
+// Settings → User actions): Future Stack creates each clinic's account by hand, and these
+// rules let any signed-in account set up one new clinic.
+//
+//  - Anyone may read a clinic's public profile (the booking page needs it), but nobody can
+//    list all clinics.
+//  - Anyone may create a booking, but only a 'new' web booking with exactly the expected
+//    fields, sizes and a server timestamp, for a clinic that exists.
+//  - Everything else under a clinic — bookings, patients, the follow-up log — is for the
+//    accounts in that clinic's ownerUids, and nobody else.
+//  - A clinic's staff cannot change ownerUids or the plan; Future Stack does that in the console.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function clinic(cid) { return get(/databases/$(database)/documents/clinics/$(cid)); }
+    function isStaff(cid) {
+      return signedIn() && exists(/databases/$(database)/documents/clinics/$(cid))
+        && request.auth.uid in clinic(cid).data.ownerUids;
+    }
+    function shortString(v, max) { return v is string && v.size() <= max; }
+
+    function validProfile(d) {
+      return shortString(d.name, 80)
+        && (!('logo' in d) || shortString(d.logo, 200000))
+        && (!('templates' in d) || d.templates is map)
+        && (!('services' in d) || (d.services is list && d.services.size() <= 60));
+    }
+
+    function validWebBooking(d) {
+      return d.keys().hasOnly(['name', 'phone', 'service', 'date', 'time', 'note', 'status', 'source', 'lang', 'createdAt'])
+        && d.keys().hasAll(['name', 'phone', 'service', 'date', 'status', 'source', 'createdAt'])
+        && d.status == 'new' && d.source == 'web'
+        && d.name is string && d.name.size() >= 2 && d.name.size() <= 60
+        && d.phone is string && d.phone.matches('^8801[3-9][0-9]{8}$')
+        && shortString(d['service'], 60) && d['service'].size() > 0  // 'service' is a keyword in the rules language
+        && d.date is string && d.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && (!('time' in d) || (d.time is string && d.time.matches('^([0-9]{2}:[0-9]{2})?$')))
+        && (!('note' in d) || shortString(d.note, 300))
+        && (!('lang' in d) || d.lang in ['bn', 'en'])
+        && d.createdAt == request.time;
+    }
+
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      // The pointer may only name a clinic this account belongs to (checked after the batch
+      // that creates the clinic, hence getAfter).
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['clinicId'])
+        && request.resource.data.clinicId is string
+        && request.auth.uid in getAfter(/databases/$(database)/documents/clinics/$(request.resource.data.clinicId)).data.ownerUids;
+      allow delete: if false;
+    }
+
+    match /clinics/{cid} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if signedIn()
+        && cid.matches('^[a-z0-9-]{3,40}$')
+        && request.resource.data.ownerUids == [request.auth.uid]
+        && request.resource.data.get('plan', '') == 'starter'
+        && validProfile(request.resource.data);
+      allow update: if isStaff(cid)
+        && request.resource.data.ownerUids == resource.data.ownerUids
+        && request.resource.data.get('plan', '') == resource.data.get('plan', '')
+        && validProfile(request.resource.data);
+      allow delete: if false;
+
+      match /bookings/{bid} {
+        allow create: if isStaff(cid)
+          || (exists(/databases/$(database)/documents/clinics/$(cid)) && validWebBooking(request.resource.data));
+        allow read, update, delete: if isStaff(cid);
+      }
+      match /patients/{pid} {
+        allow read, write: if isStaff(cid);
+      }
+      match /log/{key} {
+        allow read, write: if isStaff(cid);
+      }
+    }
+  }
+}
